@@ -98,7 +98,12 @@
 
   function progressOf(id) {
     const entry = findEntry(id);
-    return entry ? Core.progress(store.get(PKEY(id), null), questionsOf(entry.test), entry.test.duration * 60) : null;
+    if (!entry) return null;
+    const raw = store.get(PKEY(id), null);
+    const progress = Core.progress(raw, questionsOf(entry.test), entry.test.duration * 60);
+    // Never assign a resumed guest or legacy attempt to whoever happens to log in.
+    if (progress) progress.ownerUid = typeof raw.ownerUid === 'string' ? raw.ownerUid : null;
+    return progress;
   }
 
   function showHome() {
@@ -266,6 +271,7 @@
     }
     run = {
       entry: entry,
+      ownerUid: prog.ownerUid,
       test: test,
       questions: questions,
       responses: prog.responses.slice(),
@@ -285,6 +291,7 @@
 
   function newAttempt(questions) {
     return {
+      ownerUid: window.AakashAccount?.getUser()?.uid || null,
       responses: questions.map(() => null),
       marked: questions.map(() => false),
       visited: questions.map(() => false),
@@ -297,6 +304,7 @@
     if (!run) return;
     if (Number.isFinite(run.deadline)) run.timeLeft = Core.remaining(run.deadline);
     store.set(PKEY(run.test.id), {
+      ownerUid: run.ownerUid,
       responses: run.responses,
       marked: run.marked,
       visited: run.visited,
@@ -508,6 +516,7 @@
     const totalMarks = scored.total;
     const timeUsed = run.total - Math.max(0, run.timeLeft);
     const result = {
+      ownerUid: run.ownerUid,
       testId: run.test.id,
       title: run.test.title,
       exam: run.entry.exam.name,
@@ -528,7 +537,10 @@
       at: Date.now()
     };
     store.set(RKEY(run.test.id), result);
-    window.AakashAccount?.save('testAttempts', result.testId+'-'+result.at, result);
+    if (result.ownerUid && result.ownerUid === window.AakashAccount?.getUser()?.uid &&
+        window.AakashCloudSchema?.supportsCloud(result.exam)) {
+      window.AakashAccount?.save('testAttempts', result.testId+'-'+result.at, result);
+    }
     store.del(PKEY(run.test.id));
     const prevBest = store.get(BKEY(run.test.id), null);
     if (!prevBest || score > prevBest.score) store.set(BKEY(run.test.id), { score: score, total: totalMarks, at: Date.now() });
@@ -560,10 +572,12 @@
     solutionFilter = 'all';
     const questions = questionsOf(entry.test);
     const pct = result.total ? Math.round((Math.max(0, result.score) / result.total) * 100) : 0;
+    const cloudExam = window.AakashCloudSchema?.supportsCloud(result.exam);
     $('#result-body').innerHTML =
       '<div class="result-head">' +
       '<span class="result-exam" style="--card-accent:' + entry.exam.accent + '">' + esc(result.exam) + ' · ' + esc(result.subject) + '</span>' +
       '<h2>' + esc(result.title) + '</h2>' +
+      (cloudExam === false ? '<p>Results and bookmarks for this exam stay on this device.</p>' : '') +
       (result.auto ? '<p class="result-auto">Time ran out — the test was submitted automatically.</p>' : '') +
       '</div>' +
       '<div class="result-score">' +
@@ -580,9 +594,38 @@
       '<button type="button" class="btn btn-ghost" id="res-home">Back to tests</button>' +
       '<button type="button" class="btn btn-ghost" id="res-retake">Retake test</button>' +
       '<button type="button" class="btn btn-primary" id="res-review">Review solutions</button>' +
+      (cloudExam ? '<button type="button" class="btn btn-ghost" id="res-save">Save to Google account</button>' : '') +
       '</div>' +
+      '<p role="status" id="res-save-status"></p>' +
       (Object.keys(result.topics).length > 1 ? topicBreakdown(result.topics) : '');
     $('#res-home').addEventListener('click', () => go('#/'));
+    if (cloudExam) $('#res-save').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      const status = $('#res-save-status');
+      const account = window.AakashAccount;
+      const user = account?.getUser();
+      if (!user) { status.textContent = 'Sign in first, then select Save again.'; return; }
+      const key = RKEY(result.testId);
+      const current = store.get(key, null);
+      if (!current || current.at !== result.at || (current?.ownerUid && current.ownerUid !== user.uid) ||
+          (result.ownerUid && result.ownerUid !== user.uid)) {
+        status.textContent = 'This attempt is unavailable for this account.';
+        return;
+      }
+      if (!window.confirm('Save ' + result.title + ' (' + result.score + '/' + result.total +
+          ') to ' + (user.email || user.displayName || user.uid) + '? Only save your own attempt.')) return;
+      result.ownerUid = user.uid;
+      store.set(key, result);
+      if (store.get(key, null)?.ownerUid !== user.uid) {
+        status.textContent = 'Device storage unavailable. No upload attempted.';
+        return;
+      }
+      button.disabled = true;
+      try {
+        const ok = await account.save('testAttempts', result.testId+'-'+result.at, result);
+        status.textContent = ok ? 'Saved to your account.' : 'Could not save. Check your account panel.';
+      } finally { button.disabled = false; }
+    });
     $('#res-retake').addEventListener('click', () => { store.del(RKEY(result.testId)); lastResult = null; go('#/t/' + result.testId); });
     $('#res-review').addEventListener('click', () => { $('#solutions').hidden = false; $('#solutions').scrollIntoView({ behavior: 'smooth' }); });
     renderSolutions(entry, result, questions);
@@ -724,6 +767,20 @@
     window.addEventListener('hashchange', route);
     window.addEventListener('beforeunload', () => { if (run) saveProgress(); });
   }
+
+  /* Expose the current question only for an explicit bookmark action. */
+  window.AakashTestCentre = Object.freeze({
+    getCurrentBookmark() {
+      if (!run || !run.questions[run.current]) return null;
+      const q = run.questions[run.current];
+      return {
+        exam: run.entry.exam.name,
+        subject: run.entry.subject.name,
+        topic: q.t, question: q.q, options: q.o.slice(),
+        answerIndex: q.a, explanation: q.e
+      };
+    }
+  });
 
   /* ------------------------------------------------------------------- boot */
   wire();
