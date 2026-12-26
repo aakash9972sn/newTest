@@ -13,11 +13,18 @@
        (integer&&!Number.isInteger(value)))throw new Error('Invalid '+field+' for cloud saving.');
     return value;
   };
-  const exam=(value)=>{
-    if(value==='NEET'||value==='NEET UG')return 'NEET UG';
-    if(value==='GATE'||value==='GATE ECE')return 'GATE ECE';
-    throw new Error('Unrecognized exam for cloud saving.');
-  };
+  // Cloud rules currently allow two exams. Keep the actual paper name for
+  // device-only history and bookmarks, even if more papers are added later.
+  const examNames = new Map([
+    ['NEET','NEET UG'], ['NEET UG','NEET UG'], ['GATE','GATE ECE'],
+    ['GATE ECE','GATE ECE'], ['CUET PG','CUET PG'], ['CUCET','CUCET']
+  ]);
+  const exam = value => examNames.get(value) || validString(value,1,80,'exam');
+  const supportsCloud = value => ['NEET UG','GATE ECE'].includes(exam(value));
+  function cloudExam(value) {
+    if (!supportsCloud(value)) throw new Error(exam(value)+' is available on this device only.');
+    return exam(value);
+  }
   function uid(user) {
     if(!user||typeof user.uid!=='string'||!user.uid.trim())
       throw new Error('Google sign-in is required for cloud saving.');
@@ -50,7 +57,7 @@
       result.mode:(String(result.testId||'').startsWith('ai-')?'gemini':'curated');
     return {
       uid:uid(user),
-      exam:exam(result.exam),
+      exam:cloudExam(result.exam),
       subject:validString(result.subject,1,80,'subject'),
       mode:selectedMode,
       score:number(result.score,-100,1000,'score'),
@@ -72,7 +79,7 @@
       throw new Error('Question must contain four valid options.');
     return {
       uid:uid(user),
-      exam:exam(q.exam),
+      exam:cloudExam(q.exam),
       subject:validString(q.subject,1,80,'subject'),
       topic:validString(q.topic??q.t,1,120,'topic'),
       question:validString(q.question??q.q,5,1000,'question'),
@@ -99,6 +106,6 @@
     };
   }
   window.AakashCloudSchema=Object.freeze({
-    userCreate,testAttempt,bookmark,order,exam,displayName
+    userCreate,testAttempt,bookmark,order,exam,supportsCloud,displayName
   });
 })();

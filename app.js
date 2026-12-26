@@ -26,6 +26,7 @@
   const RKEY = (id) => 'tclab.result.' + id;
 
   /* ------------------------------------------------------------------ index */
+  const Core = window.TestCentreCore;
   const EXAMS = window.EXAM_DATA || [];
   const BANKS = window.QUESTION_BANKS || {};
   const TESTS = [];
@@ -70,6 +71,8 @@
   }
 
   function route() {
+    closeModal(false);
+    if (run) { saveProgress(true); run = null; stopTimer(); }
     const hash = location.hash || '#/';
     const tMatch = hash.match(/^#\/t\/(.+)$/);
     const rMatch = hash.match(/^#\/r\/(.+)$/);
@@ -93,7 +96,15 @@
   let filterSubject = 'all';
   let searchTerm = '';
 
-  function progressOf(id) { return store.get(PKEY(id), null); }
+  function progressOf(id) {
+    const entry = findEntry(id);
+    if (!entry) return null;
+    const raw = store.get(PKEY(id), null);
+    const progress = Core.progress(raw, questionsOf(entry.test), entry.test.duration * 60);
+    // Never assign a resumed guest or legacy attempt to whoever happens to log in.
+    if (progress) progress.ownerUid = typeof raw.ownerUid === 'string' ? raw.ownerUid : null;
+    return progress;
+  }
 
   function showHome() {
     stopTimer();
@@ -115,7 +126,7 @@
     const inProgress = TESTS.filter((x) => progressOf(x.test.id)).length;
     const attempted = TESTS.filter((x) => store.get(BKEY(x.test.id), null)).length;
     const subjectCount = EXAMS.reduce((n, e) => n + e.subjects.length, 0);
-    const questions = TESTS.reduce((n, x) => n + questionsOf(x.test).length, 0);
+    const questions = new Set(TESTS.flatMap(x => questionsOf(x.test).map(q => JSON.stringify([q.q, q.o])))).size;
     const stats = [
       { v: TESTS.length, l: 'Tests' },
       { v: subjectCount, l: 'Subjects' },
@@ -132,7 +143,7 @@
       const active = t.id === filterExam ? ' is-active' : '';
       const exam = EXAMS.find((e) => e.id === t.id);
       const style = exam ? ' style="--tab-accent:' + exam.accent + '"' : '';
-      return '<button type="button" class="tab' + active + '" data-exam="' + esc(t.id) + '"' + style + '>' + esc(t.name) + '</button>';
+      return '<button type="button" class="tab' + active + '" aria-pressed="' + (t.id === filterExam) + '" data-exam="' + esc(t.id) + '"' + style + '>' + esc(t.name) + '</button>';
     }).join('');
     $$('#exam-tabs .tab').forEach((btn) => btn.addEventListener('click', () => {
       filterExam = btn.dataset.exam;
@@ -152,7 +163,7 @@
 
   function renderSubjectChips() {
     const subs = subjectsForFilter();
-    const chips = [{ id: 'all', name: 'All subjects' }].concat(subs);
+    const chips = [{ id: 'all', name: 'All subjects' }].concat(subs.map(s => ({ ...s, name: subs.filter(other => other.name === s.name).length > 1 ? s.name + ' · ' + s.exam.name : s.name })));
     $('#subject-chips').innerHTML = chips.map((s) => {
       const active = s.id === filterSubject ? ' is-active' : '';
       return '<button type="button" class="chip' + active + '" data-subject="' + esc(s.id) + '">' + esc(s.name) + '</button>';
@@ -239,6 +250,7 @@
       '<div class="card-tags"><span class="tag tag-exam">' + esc(x.exam.name) + '</span><span class="tag">' + esc(x.subject.name) + '</span>' +
       (test.level ? '<span class="tag tag-level">' + esc(test.level) + '</span>' : '') + '</div>' +
       '<h3 class="card-title">' + esc(test.title) + '</h3>' +
+      (test.pyp ? '<p class="paper-date">' + esc(test.date) + '</p><p class="paper-note">Full paper · 1 disputed question excluded from score</p>' : '') +
       '<dl class="card-meta">' +
       '<div><dt>Questions</dt><dd>' + qs + '</dd></div>' +
       '<div><dt>Time</dt><dd>' + test.duration + ' min</dd></div>' +
@@ -259,6 +271,7 @@
     }
     run = {
       entry: entry,
+      ownerUid: prog.ownerUid,
       test: test,
       questions: questions,
       responses: prog.responses.slice(),
@@ -278,6 +291,7 @@
 
   function newAttempt(questions) {
     return {
+      ownerUid: window.AakashAccount?.getUser()?.uid || null,
       responses: questions.map(() => null),
       marked: questions.map(() => false),
       visited: questions.map(() => false),
@@ -286,14 +300,17 @@
     };
   }
 
-  function saveProgress() {
+  function saveProgress(paused = false) {
     if (!run) return;
+    if (Number.isFinite(run.deadline)) run.timeLeft = Core.remaining(run.deadline);
     store.set(PKEY(run.test.id), {
+      ownerUid: run.ownerUid,
       responses: run.responses,
       marked: run.marked,
       visited: run.visited,
       current: run.current,
       timeLeft: run.timeLeft,
+      deadline: paused ? null : run.deadline,
       updated: Date.now()
     });
   }
@@ -303,6 +320,7 @@
     $('#runner-sub').textContent = run.entry.exam.name + ' · ' + run.entry.subject.name;
     $('#runner-count').textContent = String(run.questions.length);
     $('#runner-marking').textContent = 'Marking ' + markLabel(run.test);
+    $('#runner-note').textContent = run.test.pyp ? run.test.sourceNote + ' Save & exit pauses the timer.' : 'Save & exit pauses the timer. The timer continues while this attempt is open.';
     renderPalette();
     updateProgressBar();
     updateTimerText();
@@ -310,14 +328,22 @@
 
   function startTimer() {
     stopTimer();
-    updateTimerText();
-    timerId = setInterval(() => {
+    run.deadline = Date.now() + run.timeLeft * 1000;
+    saveProgress();
+    const tick = () => {
       if (!run) return;
-      run.timeLeft--;
+      run.timeLeft = Core.remaining(run.deadline);
       updateTimerText();
-      if (run.timeLeft % 5 === 0) saveProgress();
-      if (run.timeLeft <= 0) { stopTimer(); submit(true); }
-    }, 1000);
+      if (run.timeLeft <= 0) { submit(true); return; }
+      saveProgress();
+    };
+    tick();
+    if (run) timerId = setInterval(tick, 1000);
+  }
+  function expired() {
+    if (!run) return true;
+    if (Number.isFinite(run.deadline) && Core.remaining(run.deadline) <= 0) { submit(true); return true; }
+    return false;
   }
   function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
 
@@ -366,6 +392,7 @@
   }
 
   function goToQuestion(i) {
+    if (expired()) return;
     run.current = clamp(i, 0, run.questions.length - 1);
     run.visited[run.current] = true;
     renderQuestion();
@@ -379,11 +406,13 @@
     const q = run.questions[i];
     $('#q-index').textContent = 'Question ' + (i + 1) + ' of ' + run.questions.length;
     $('#q-topic').textContent = q.t || '';
+    $('#q-source-note').hidden = !q.unscored;
+    $('#q-source-note').textContent = q.unscored ? 'Review-only: the source flags a disputed answer key. This question does not affect your score.' : '';
     $('#q-text').textContent = q.q;
     const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
     $('#q-options').innerHTML = q.o.map((opt, oi) => {
       const selected = run.responses[i] === oi;
-      return '<button type="button" class="opt' + (selected ? ' is-selected' : '') + '" data-oi="' + oi + '">' +
+      return '<button type="button" class="opt' + (selected ? ' is-selected' : '') + '" aria-pressed="' + selected + '" data-oi="' + oi + '">' +
         '<span class="opt-key">' + letters[oi] + '</span><span class="opt-text">' + esc(opt) + '</span></button>';
     }).join('');
     $$('#q-options .opt').forEach((btn) => btn.addEventListener('click', () => selectOption(Number(btn.dataset.oi))));
@@ -395,22 +424,25 @@
   }
 
   function selectOption(oi) {
+    if (expired()) return;
     run.responses[run.current] = oi;
-    $$('#q-options .opt').forEach((btn) => btn.classList.toggle('is-selected', Number(btn.dataset.oi) === oi));
+    $$('#q-options .opt').forEach((btn) => { const selected = Number(btn.dataset.oi) === oi; btn.classList.toggle('is-selected', selected); btn.setAttribute('aria-pressed', String(selected)); });
     renderPalette();
     updateProgressBar();
     saveProgress();
   }
 
   function clearResponse() {
+    if (expired()) return;
     run.responses[run.current] = null;
-    $$('#q-options .opt').forEach((btn) => btn.classList.remove('is-selected'));
+    $$('#q-options .opt').forEach((btn) => { btn.classList.remove('is-selected'); btn.setAttribute('aria-pressed', 'false'); });
     renderPalette();
     updateProgressBar();
     saveProgress();
   }
 
   function toggleMark() {
+    if (expired()) return;
     run.marked[run.current] = !run.marked[run.current];
     $('#btn-mark').classList.toggle('is-on', run.marked[run.current]);
     $('#btn-mark').setAttribute('aria-pressed', String(run.marked[run.current]));
@@ -419,10 +451,11 @@
   }
 
   function nextQuestion() {
+    if (expired()) return;
     if (run.current < run.questions.length - 1) goToQuestion(run.current + 1);
     else askSubmit();
   }
-  function prevQuestion() { if (run.current > 0) goToQuestion(run.current - 1); }
+  function prevQuestion() { if (expired()) return; if (run.current > 0) goToQuestion(run.current - 1); }
 
   function paletteIsMobile() { return window.matchMedia('(max-width: 900px)').matches; }
   function openPalette() {
@@ -473,25 +506,17 @@
   }
 
   function submit(auto) {
+    if (!run) return;
+    closeModal(false);
     stopTimer();
-    const m = markingOf(run.test);
-    let correct = 0, wrong = 0, unattempted = 0;
-    const topicStats = {};
-    run.questions.forEach((q, i) => {
-      const r = run.responses[i];
-      const topic = q.t || 'General';
-      if (!topicStats[topic]) topicStats[topic] = { correct: 0, wrong: 0, unattempted: 0, total: 0 };
-      topicStats[topic].total++;
-      if (r === null || r === undefined) { unattempted++; topicStats[topic].unattempted++; }
-      else if (r === q.a) { correct++; topicStats[topic].correct++; }
-      else { wrong++; topicStats[topic].wrong++; }
-    });
-    const score = Math.round((correct * m.correct - wrong * m.wrong) * 100) / 100;
-    const totalMarks = run.questions.length * m.correct;
-    const attempted = correct + wrong;
-    const accuracy = attempted ? Math.round((correct / attempted) * 100) : 0;
+    if (Number.isFinite(run.deadline)) run.timeLeft = Core.remaining(run.deadline);
+    const scored = Core.score(run.questions, run.responses, markingOf(run.test));
+    const { correct, wrong, unattempted, accuracy, score, excluded } = scored;
+    const topicStats = scored.topics;
+    const totalMarks = scored.total;
     const timeUsed = run.total - Math.max(0, run.timeLeft);
     const result = {
+      ownerUid: run.ownerUid,
       testId: run.test.id,
       title: run.test.title,
       exam: run.entry.exam.name,
@@ -499,6 +524,7 @@
       score: score,
       total: totalMarks,
       correct: correct,
+      excluded: excluded,
       wrong: wrong,
       unattempted: unattempted,
       accuracy: accuracy,
@@ -511,7 +537,10 @@
       at: Date.now()
     };
     store.set(RKEY(run.test.id), result);
-    window.AakashAccount?.save('testAttempts', result.testId+'-'+result.at, result);
+    if (result.ownerUid && result.ownerUid === window.AakashAccount?.getUser()?.uid &&
+        window.AakashCloudSchema?.supportsCloud(result.exam)) {
+      window.AakashAccount?.save('testAttempts', result.testId+'-'+result.at, result);
+    }
     store.del(PKEY(run.test.id));
     const prevBest = store.get(BKEY(run.test.id), null);
     if (!prevBest || score > prevBest.score) store.set(BKEY(run.test.id), { score: score, total: totalMarks, at: Date.now() });
@@ -527,10 +556,10 @@
     const answered = run.responses.filter((r) => r !== null && r !== undefined).length;
     modal({
       title: 'Leave the test?',
-      body: '<p>Your progress is saved, so you can resume later. You have answered <b>' + answered + '</b> of <b>' + run.questions.length + '</b>.</p>',
+      body: '<p>Save & exit pauses the timer and saves your progress so you can resume later. You have answered <b>' + answered + '</b> of <b>' + run.questions.length + '</b>.</p>',
       confirm: 'Save & exit',
       cancel: 'Stay',
-      onConfirm: () => { saveProgress(); run = null; go('#/'); }
+      onConfirm: () => { if (expired()) return; saveProgress(true); run = null; go('#/'); }
     });
   }
 
@@ -539,13 +568,16 @@
     stopTimer();
     setScreen('result');
     const result = lastResult && lastResult.testId === entry.test.id ? lastResult : store.get(RKEY(entry.test.id), null);
-    if (!result) { go('#/'); return; }
+    if (!result || !Array.isArray(result.responses) || !result.topics) { go('#/'); return; }
+    solutionFilter = 'all';
     const questions = questionsOf(entry.test);
     const pct = result.total ? Math.round((Math.max(0, result.score) / result.total) * 100) : 0;
+    const cloudExam = window.AakashCloudSchema?.supportsCloud(result.exam);
     $('#result-body').innerHTML =
       '<div class="result-head">' +
       '<span class="result-exam" style="--card-accent:' + entry.exam.accent + '">' + esc(result.exam) + ' · ' + esc(result.subject) + '</span>' +
       '<h2>' + esc(result.title) + '</h2>' +
+      (cloudExam === false ? '<p>Results and bookmarks for this exam stay on this device.</p>' : '') +
       (result.auto ? '<p class="result-auto">Time ran out — the test was submitted automatically.</p>' : '') +
       '</div>' +
       '<div class="result-score">' +
@@ -554,6 +586,7 @@
       scoreRow('Correct', result.correct, 'good') +
       scoreRow('Wrong', result.wrong, 'bad') +
       scoreRow('Unattempted', result.unattempted, 'neutral') +
+      (result.excluded ? scoreRow('Review-only (not scored)', result.excluded, 'neutral') : '') +
       scoreRow('Accuracy', result.accuracy + '%', 'accent') +
       scoreRow('Time used', fmtTime(result.timeUsed) + ' / ' + fmtTime(result.totalTime), 'neutral') +
       '</div></div>' +
@@ -561,10 +594,39 @@
       '<button type="button" class="btn btn-ghost" id="res-home">Back to tests</button>' +
       '<button type="button" class="btn btn-ghost" id="res-retake">Retake test</button>' +
       '<button type="button" class="btn btn-primary" id="res-review">Review solutions</button>' +
+      (cloudExam ? '<button type="button" class="btn btn-ghost" id="res-save">Save to Google account</button>' : '') +
       '</div>' +
+      '<p role="status" id="res-save-status"></p>' +
       (Object.keys(result.topics).length > 1 ? topicBreakdown(result.topics) : '');
     $('#res-home').addEventListener('click', () => go('#/'));
-    $('#res-retake').addEventListener('click', () => { store.del(RKEY(result.testId)); go('#/t/' + result.testId); });
+    if (cloudExam) $('#res-save').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      const status = $('#res-save-status');
+      const account = window.AakashAccount;
+      const user = account?.getUser();
+      if (!user) { status.textContent = 'Sign in first, then select Save again.'; return; }
+      const key = RKEY(result.testId);
+      const current = store.get(key, null);
+      if (!current || current.at !== result.at || (current?.ownerUid && current.ownerUid !== user.uid) ||
+          (result.ownerUid && result.ownerUid !== user.uid)) {
+        status.textContent = 'This attempt is unavailable for this account.';
+        return;
+      }
+      if (!window.confirm('Save ' + result.title + ' (' + result.score + '/' + result.total +
+          ') to ' + (user.email || user.displayName || user.uid) + '? Only save your own attempt.')) return;
+      result.ownerUid = user.uid;
+      store.set(key, result);
+      if (store.get(key, null)?.ownerUid !== user.uid) {
+        status.textContent = 'Device storage unavailable. No upload attempted.';
+        return;
+      }
+      button.disabled = true;
+      try {
+        const ok = await account.save('testAttempts', result.testId+'-'+result.at, result);
+        status.textContent = ok ? 'Saved to your account.' : 'Could not save. Check your account panel.';
+      } finally { button.disabled = false; }
+    });
+    $('#res-retake').addEventListener('click', () => { store.del(RKEY(result.testId)); lastResult = null; go('#/t/' + result.testId); });
     $('#res-review').addEventListener('click', () => { $('#solutions').hidden = false; $('#solutions').scrollIntoView({ behavior: 'smooth' }); });
     renderSolutions(entry, result, questions);
     if (window.TestCentreAI) window.TestCentreAI.mount(result, questions);
@@ -594,7 +656,8 @@
       { id: 'all', label: 'All (' + questions.length + ')' },
       { id: 'wrong', label: 'Wrong (' + result.wrong + ')' },
       { id: 'correct', label: 'Correct (' + result.correct + ')' },
-      { id: 'skipped', label: 'Skipped (' + result.unattempted + ')' }
+      { id: 'skipped', label: 'Skipped (' + result.unattempted + ')' },
+      ...(result.excluded ? [{ id: 'excluded', label: 'Review-only (' + result.excluded + ')' }] : [])
     ];
     wrap.innerHTML =
       '<div class="solutions-head"><h2>Solutions &amp; explanations</h2>' +
@@ -608,41 +671,61 @@
     const list = $('#solution-list');
     questions.forEach((q, i) => {
       const r = result.responses[i];
-      const state = (r === null || r === undefined) ? 'skipped' : (r === q.a ? 'correct' : 'wrong');
+      const state = Core.state(q, r);
       if (solutionFilter !== 'all' && solutionFilter !== state) return;
-      const badge = { correct: 'Correct', wrong: 'Wrong', skipped: 'Skipped' }[state];
+      const badge = { correct: 'Correct', wrong: 'Wrong', skipped: 'Skipped', excluded: 'Review-only' }[state];
       const opts = q.o.map((opt, oi) => {
         let cls = 'opt-static';
-        if (oi === q.a) cls += ' is-correct';
-        else if (oi === r) cls += ' is-wrong';
+        if (!q.unscored && oi === q.a) cls += ' is-correct';
+        else if (!q.unscored && oi === r) cls += ' is-wrong';
+        else if (q.unscored && oi === r) cls += ' is-selected';
         return '<div class="' + cls + '"><span class="opt-key">' + letters[oi] + '</span><span class="opt-text">' + esc(opt) + '</span></div>';
       }).join('');
       list.insertAdjacentHTML('beforeend',
         '<details data-ai-qindex="' + i + '" class="solution is-' + state + '"' + (solutionFilter !== 'all' ? ' open' : '') + '>' +
         '<summary><span class="sol-num">' + (i + 1) + '</span><span class="sol-q">' + esc(q.q) + '</span><span class="sol-badge">' + badge + '</span></summary>' +
         '<div class="sol-body"><div class="sol-opts">' + opts + '</div>' +
-        '<div class="sol-explain"><b>Explanation.</b> ' + esc(q.e || '—') + '</div></div></details>');
+        '<div class="sol-explain"><b>' + (q.sourceAnswer ? 'Source answer note.' : 'Explanation.') + '</b> ' + esc(q.e || '—') + '</div></div></details>');
     });
     if (!list.children.length) list.innerHTML = '<p class="muted">Nothing to show for this filter.</p>';
     if (window.TestCentreAI) window.TestCentreAI.mountSolutions(result, questions);
   }
 
   /* ----------------------------------------------------------------- modal */
+  let modalFocus = null;
+  function closeModal(restoreFocus = true) {
+    const m = $('#modal');
+    m.hidden = true;
+    m.innerHTML = '';
+    m.onclick = null;
+    m.onkeydown = null;
+    if (restoreFocus && modalFocus && modalFocus.isConnected) modalFocus.focus({ preventScroll: true });
+    modalFocus = null;
+  }
   function modal(opts) {
+    closeModal(false);
+    modalFocus = document.activeElement;
     const m = $('#modal');
     m.hidden = false;
     m.innerHTML =
-      '<div class="modal-card" role="dialog" aria-modal="true">' +
-      '<h3>' + esc(opts.title) + '</h3><div class="modal-body">' + opts.body + '</div>' +
+      '<div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">' +
+      '<h3 id="modal-title">' + esc(opts.title) + '</h3><div class="modal-body">' + opts.body + '</div>' +
       '<div class="modal-actions">' +
       '<button type="button" class="btn btn-ghost" id="modal-cancel">' + esc(opts.cancel || 'Cancel') + '</button>' +
       '<button type="button" class="btn btn-primary" id="modal-confirm">' + esc(opts.confirm || 'Confirm') + '</button>' +
       '</div></div>';
-    const close = () => { m.hidden = true; m.innerHTML = ''; };
-    $('#modal-cancel').addEventListener('click', close);
-    $('#modal-confirm').addEventListener('click', () => { close(); if (opts.onConfirm) opts.onConfirm(); });
-    m.addEventListener('click', (e) => { if (e.target === m) close(); }, { once: true });
-    $('#modal-confirm').focus();
+    $('#modal-cancel').addEventListener('click', () => closeModal());
+    $('#modal-confirm').addEventListener('click', () => { closeModal(); if (opts.onConfirm) opts.onConfirm(); });
+    m.onclick = (e) => { if (e.target === m) closeModal(); };
+    m.onkeydown = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); closeModal(); }
+      if (e.key === 'Tab') {
+        const first = $('#modal-cancel'), last = $('#modal-confirm');
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    };
+    $('#modal-cancel').focus();
   }
 
   /* ------------------------------------------------------------------- wire */
@@ -670,7 +753,7 @@
         }
         return;
       }
-      if (e.target.matches('input, textarea')) return;
+      if (e.target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]')) return;
       const key = e.key;
       if (/^[1-9]$/.test(key)) { const n = Number(key) - 1; if (run && n < run.questions[run.current].o.length) selectOption(n); }
       else if (key === 'ArrowRight') { saveProgress(); nextQuestion(); }
@@ -685,14 +768,13 @@
     window.addEventListener('beforeunload', () => { if (run) saveProgress(); });
   }
 
-  /* Expose ONLY the current question for an explicit Google bookmark action.
-     No exam answer or private attempt is uploaded unless the user requests it. */
+  /* Expose the current question only for an explicit bookmark action. */
   window.AakashTestCentre = Object.freeze({
     getCurrentBookmark() {
       if (!run || !run.questions[run.current]) return null;
       const q = run.questions[run.current];
       return {
-        exam: run.entry.exam.id === 'neet' ? 'NEET UG' : 'GATE ECE',
+        exam: run.entry.exam.name,
         subject: run.entry.subject.name,
         topic: q.t, question: q.q, options: q.o.slice(),
         answerIndex: q.a, explanation: q.e

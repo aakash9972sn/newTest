@@ -120,5 +120,5 @@ test('Firebase uses the EXACT named database, Google popup and separate strict w
   assert.match(authSource,/profileReady\s*=\s*ensureUserDocument/);
   assert.match(appSource,/getCurrentBookmark\(\)/);
   assert.ok(html.indexOf('cloud-records.js')<html.indexOf('firebase-account.js'));
-  assert.match(html,/firebase-account\.js\?v=20261120-profile1/);
+  assert.match(html,/firebase-account\.js\?v=20261226-profile2/);
 });

@@ -41,7 +41,7 @@
   heading.textContent = 'Your account';
   const intro = document.createElement('p');
   intro.className = 'account-intro';
-  intro.textContent = 'Sign in to keep your test history and question bookmarks across devices.';
+  intro.textContent = 'Start a NEET or GATE test while signed in to save results automatically. Other papers stay on this device. You can import an individual result from its score screen.';
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'account-close';
@@ -109,13 +109,15 @@
 
   const message = (text) => { status.textContent = text; };
   const clearDiagnostic = () => { diagnostics.hidden = true; hint.textContent = ''; };
+  const host = window.location.hostname;
+  const authSettings = 'https://console.firebase.google.com/project/' + firebaseConfig.projectId + '/authentication/';
   const friendlyError = (error) => {
     const code = String(error?.code || error?.message || 'unknown-error');
     const details = {
       'auth/popup-blocked': 'Google login popup was blocked. Allow popups for this website and try again.',
       'auth/popup-closed-by-user': 'Google sign-in was cancelled.',
       'auth/cancelled-popup-request': 'Another Google login popup is already open.',
-      'auth/unauthorized-domain': 'Google sign-in is blocked by Firebase: aakash9972sn.github.io is not an authorized domain.',
+      'auth/unauthorized-domain': 'Firebase has not authorized Google sign-in on ' + host + '.',
       'auth/operation-not-allowed': 'Google sign-in is disabled in Firebase Authentication.',
       'auth/network-request-failed': 'Could not contact Google sign-in. Check your connection or extensions.',
       'auth/initialization-timeout': 'Firebase sign-in initialization timed out. Retry.',
@@ -128,8 +130,9 @@
     message(text);
     if (['auth/unauthorized-domain', 'auth/operation-not-allowed'].includes(code)) {
       diagnostics.hidden = false;
+      consoleLink.href = authSettings + (code === 'auth/unauthorized-domain' ? 'settings' : 'providers');
       hint.textContent = code === 'auth/unauthorized-domain'
-        ? 'Project owner action: Firebase Console → Authentication → Settings → Authorized domains → add aakash9972sn.github.io (no https:// or /newTest/).'
+        ? 'Project owner action: Firebase Console → Authentication → Settings → Authorized domains → check ' + host + ' (expected GitHub Pages host: aakash9972sn.github.io).'
         : 'Project owner action: Firebase Console → Authentication → Sign-in method → enable Google.';
     } else clearDiagnostic();
     return text;
@@ -206,7 +209,9 @@
     return true;
   }
 
+  let recordsDialog = null;
   function onSignedIn(user) {
+    recordsDialog?.close();
     const version = ++sessionVersion;
     signedInUser = user;
     profileError = null;
@@ -291,17 +296,31 @@
     if (!auth?.currentUser || !signedInUser ||
         signedInUser.uid !== auth.currentUser.uid) throw new Error('Sign in with Google first.');
     if (!signedInUser.emailVerified) throw new Error('A verified Google account is required.');
+    const version = sessionVersion;
+    const user = signedInUser;
     if (!profileReady || !(await profileReady)) throw profileError ||
       new Error('Your cloud account is not ready. Check Firebase security rules.');
-    if (auth.currentUser?.uid !== signedInUser.uid)
+    if (version !== sessionVersion || auth.currentUser?.uid !== user.uid)
       throw new Error('Google session changed. Please sign in again.');
-    return signedInUser;
+    return user;
+  }
+
+  // Strict rules permit list queries, not individual gets. Bound reads to one ID.
+  async function findRecord(user, collection, id) {
+    const ref = fs.collection(db, 'users', user.uid, collection);
+    const query = fs.query(ref, fs.where(fs.documentId(), '==', id), fs.limit(1));
+    const snapshot = await fs.getDocs(query);
+    if (auth.currentUser?.uid !== user.uid || signedInUser !== user)
+      throw new Error('Account changed during lookup.');
+    return snapshot.docs[0];
   }
 
   async function createRecord(collection, recordId, data) {
     const user = await readyUser();
     if (!['testAttempts','bookmarks','orders'].includes(collection))
       throw new Error('Unsupported cloud collection.');
+    if (collection === 'testAttempts' && data?.ownerUid !== user.uid)
+      throw new Error('Save this attempt from its original account.');
     const id = String(recordId || '').replaceAll('/', '_').slice(0,180);
     if (!id || id === '.' || id === '..') throw new Error('Invalid record identifier.');
     const payload = collection === 'testAttempts'
@@ -310,10 +329,7 @@
         ? schema.bookmark(user, data, () => fs.serverTimestamp())
         : schema.order(user, data, () => fs.serverTimestamp());
     const ref = fs.doc(db, 'users', user.uid, collection, id);
-    // These collections allow LIST + CREATE, but no UPDATE. A collection list
-    // avoids relying on separate per-document GET permissions in strict rules.
-    const listed = await fs.getDocs(fs.collection(db,'users',user.uid,collection));
-    if (listed.docs.some(doc => doc.id === id)) return true;
+    if (await findRecord(user, collection, id)) return true;
     await fs.setDoc(ref, payload);  // CREATE only; no merge or extra fields.
     return true;
   }
@@ -354,8 +370,7 @@
       try {
         const user = await readyUser();
         const ref = fs.doc(db,'users',user.uid,'orders',String(id));
-        const listed = await fs.getDocs(fs.collection(db,'users',user.uid,'orders'));
-        const orderDoc = listed.docs.find(doc => doc.id === String(id));
+        const orderDoc = await findRecord(user, 'orders', String(id));
         if (!orderDoc) throw new Error('Order not found.');
         if (orderDoc.data().status === 'cancelled') return true;
         await fs.updateDoc(ref,{status:'cancelled'}); // EXACT only allowed update.
@@ -378,24 +393,12 @@
         return true;
       } catch (error) { friendlyError(error); return false; }
     },
-    async syncLocal() {
-      if (!auth?.currentUser) return;
-      try { await readyUser(); } catch (error) { friendlyError(error); return; }
-      for (const key of Object.keys(localStorage)) {
-        if (!key.startsWith('tclab.result.')) continue;
-        try {
-          const result = JSON.parse(localStorage.getItem(key));
-          if (result?.testId && Number.isInteger(result.at))
-            await this.save('testAttempts',result.testId+'-'+result.at,result);
-        } catch (error) {
-          friendlyError(error);
-        }
-      }
-      const score = Number(localStorage.getItem('bestScore'));
-      if (Number.isInteger(score) && score > 0 && score <= 1000)
-        await this.bestGuess(score);
-    },
-    getUser() { return signedInUser; }
+    // Local history is not an upload queue. Never replay it on sign-in:
+    // it may include deleted attempts or results from another device user.
+    getUser() {
+      return signedInUser?.emailVerified && signedInUser.uid === auth?.currentUser?.uid
+        ? signedInUser : null;
+    }
   };
   window.AakashAccount = api;
 
@@ -408,23 +411,28 @@
     try {
       if (auth.currentUser) {
         await au.signOut(auth);
-        localStorage.removeItem('aakash.cloud.enabled');
+        try { localStorage.removeItem('aakash.cloud.enabled'); } catch (_) {}
         return;
       }
       const pending = au.signInWithPopup(auth,googleProvider);
       const credential = await pending;
       if (!credential.user?.emailVerified)
         throw new Error('A verified Google account is required.');
-      localStorage.setItem('aakash.cloud.enabled','1');
-      if (profileReady && (await profileReady))
-        await api.syncLocal();
-      else message('Google sign-in succeeded, but Firestore saving needs attention.');
+      try { localStorage.setItem('aakash.cloud.enabled','1'); } catch (_) {}
+      // The auth observer owns profile initialization, including delayed callbacks.
     } catch (error) { friendlyError(error); }
     finally {
       login.disabled = false;
       login.textContent = auth?.currentUser ? 'Sign out' : 'Continue with Google';
     }
   });
+
+  const deviceKey = uid => 'tclab.device-bookmarks.' + encodeURIComponent(uid);
+  function deviceBookmarks(uid) {
+    const items = JSON.parse(localStorage.getItem(deviceKey(uid)) || '[]');
+    if (!Array.isArray(items)) throw new Error('Cannot read device bookmarks.');
+    return items;
+  }
 
   // Old "bookmark this page" sent {url,title}, which violates the deployed
   // question-bookmark schema. Only a real current question is persisted.
@@ -436,12 +444,25 @@
     }
     bookmark.disabled = true;
     const id = 'question-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7);
-    try { await api.save('bookmarks',id,candidate); }
+    try {
+      const user = api.getUser();
+      if (!user) { message('Sign in first.'); return; }
+      if (schema.supportsCloud(candidate.exam)) {
+        await api.save('bookmarks',id,candidate);
+      } else {
+        const items = deviceBookmarks(user.uid);
+        items.push({id, ...candidate});
+        localStorage.setItem(deviceKey(user.uid), JSON.stringify(items));
+        message(candidate.exam + ' bookmark saved on this device only.');
+      }
+    } catch (_) { message('Unable to save bookmark on this device. Check browser storage.'); }
     finally { bookmark.disabled = false; }
   });
 
   saved.addEventListener('click', async () => {
-    if (!auth?.currentUser) { message('Sign in first to view your cloud data.'); return; }
+    const user = api.getUser();
+    if (!user) { message('Sign in first to view your saved data.'); return; }
+    const version = sessionVersion;
     const records = document.createElement('dialog');
     records.className = 'account-records';
     records.setAttribute('aria-label','Your saved data');
@@ -451,6 +472,31 @@
     closeRecords.addEventListener('click',()=>records.close());
     records.append(closeRecords);
     try {
+      const items = deviceBookmarks(user.uid);
+      if (items.length) {
+        const title = document.createElement('h3');
+        title.textContent = 'Bookmarks on this device';
+        records.append(title);
+        for (const item of items) {
+          const row = document.createElement('div');
+          row.className = 'account-record';
+          row.textContent = item.exam + ' · ' + item.question;
+          const del = document.createElement('button');
+          del.textContent = 'Delete';
+          del.addEventListener('click', () => {
+            if (version !== sessionVersion) return;
+            try {
+              const remaining = deviceBookmarks(user.uid).filter(b => b.id !== item.id);
+              localStorage.setItem(deviceKey(user.uid), JSON.stringify(remaining));
+              row.remove();
+            } catch (_) { del.textContent = 'Could not delete. Retry'; }
+          });
+          row.append(del);
+          records.append(row);
+        }
+      }
+    } catch (_) { message('Device bookmarks are unavailable.'); }
+    try {
       for(const collection of ['testAttempts','bookmarks','orders']) {
         const title = document.createElement('h3');
         title.textContent = ({
@@ -458,6 +504,7 @@
         })[collection];
         records.append(title);
         const rows = await api.list(collection);
+        if (version !== sessionVersion) return;
         if (!rows.length) {
           const empty=document.createElement('p');empty.textContent='No saved records.';
           records.append(empty);
@@ -490,8 +537,13 @@
         }
       }
     } catch (error) { friendlyError(error); }
+    if (version !== sessionVersion) return;
+    recordsDialog = records;
     document.body.append(records);
-    records.addEventListener('close',()=>records.remove(),{once:true});
+    records.addEventListener('close',()=>{
+      if (recordsDialog === records) recordsDialog = null;
+      records.remove();
+    },{once:true});
     records.showModal();
   });
 
