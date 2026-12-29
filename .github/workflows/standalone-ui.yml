@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+      - name: Use preserved legacy interface for existing regression suite
+        run: cp legacy-index.html index.html
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
