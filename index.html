@@ -16,7 +16,9 @@
 (() => {
   const canonical='https://aakash9972sn.github.io/aakash-portfolio/test-centre/';
   const hash=window.location.hash;
-  const safeHash=/^#\/(?:t|r)\/[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/.test(hash)?hash:'';
+  const knownIds=new Set(["neet-bio-repro","neet-bio-genetics","neet-bio-evolution","neet-bio-health","neet-bio-microbes","neet-bio-biotech","neet-bio-ecology","neet-bio-full","neet-phy-1","neet-phy-2","neet-phy-3","neet-chem-1","neet-chem-2","neet-chem-3","gate-em-1","gate-nt-1","gate-ss-1","gate-dc-1","gate-ac-1","gate-ed-1","gate-cs-1","gate-comm-1","gate-emt-1","gate-ga-1","cuet-pg-life-sciences-2025","cuet-pg-zoology-2022","cucet-life-sciences-2021"]);
+  const match=hash.match(/^#\/(?:t|r)\/([a-z0-9][a-z0-9_-]{0,159})$/);
+  const safeHash=match&&(knownIds.has(match[1])||/^ai-[a-z0-9]+-[a-z0-9]{1,6}$/.test(match[1]))?hash:'';
   const destination=canonical+safeHash;
   document.getElementById('canonical-test-centre').href=destination;
   window.location.replace(destination);
