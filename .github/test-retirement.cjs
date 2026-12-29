@@ -24,7 +24,7 @@ async function setup(browser,js=true){
  const browser=await chromium.launch({headless:true});
  try{
   const ctx=await setup(browser);
-  for(const [hash,expected] of [['',''],['#/t/cuet-pg-life-sciences-2025','#/t/cuet-pg-life-sciences-2025'],['#/r/cuet-pg-zoology-2022','#/r/cuet-pg-zoology-2022'],['#//evil.example/',''],['#/t/https://evil.example/',''],['#/t/%2F%2Fevil.example',''],['#https://evil.example/','']]){
+  for(const [hash,expected] of [['',''],['#/t/cuet-pg-life-sciences-2025','#/t/cuet-pg-life-sciences-2025'],['#/r/cuet-pg-zoology-2022','#/r/cuet-pg-zoology-2022'],['#/t/unknown-slug',''],['#/workspace/gate/pyp',''],['#/t/ai-abc123-xyz789','#/t/ai-abc123-xyz789'],['#//evil.example/',''],['#/t/https://evil.example/',''],['#/t/%2F%2Fevil.example',''],['#https://evil.example/','']]){
    const page=await ctx.newPage();await page.goto(prior+'?next=https%3A%2F%2Fevil.example'+hash,{waitUntil:'commit'});
    await page.waitForURL(canonical+expected);
    assert.equal(page.url(),canonical+expected);
